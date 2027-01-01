@@ -40,9 +40,6 @@ PLUGIN_LH_NO_RESULTS
 PLUGIN_LH_TRUNCATED
 	EN	Showing the latest %s. Use By date to look further back.
 
-PLUGIN_LH_UNKNOWN_ARTIST
-	EN	Unknown artist
-
 PLUGIN_LH_UNKNOWN_ALBUM
 	EN	Unknown album
 

@@ -19,8 +19,8 @@ package Plugins::ListeningHistory::Sources;
 use strict;
 use warnings;
 
+use Slim::Control::XMLBrowser;
 use Slim::Utils::Log;
-use Slim::Utils::Strings qw(cstring);
 use Slim::Utils::Timers;
 
 my $log = logger('plugin.listeninghistory');
@@ -28,14 +28,15 @@ my $log = logger('plugin.listeninghistory');
 # Qobuz album id -> its release type, for this server run (fetchReleaseType).
 my %QOBUZ_TYPE;
 
-# url scheme -> source tag, for the services whose tracks we can rebuild an album for.
-# (LL Sources.pm %SCHEME)
-my %SCHEME = (
-    qobuz    => 'qobuz',
-    bandcamp => 'bandcamp',
-    tidal    => 'tidal',
-    deezer   => 'deezer',
-    spotify  => 'spotify',
+# The streaming services, by url scheme: the plugin and its call that returns an album's tracks, and
+# how it wants the album id (the wrong form returns an empty album, not an error). Bandcamp's needs
+# the album page's address, which a playing track does not give.
+my %SERVICE = (
+    qobuz    => ['Plugins::Qobuz::Plugin',  'QobuzGetTracks', sub { { album_id => $_[0] } }],
+    tidal    => ['Plugins::TIDAL::Plugin',  'getAlbum',       sub { { id => $_[0] } }],
+    deezer   => ['Plugins::Deezer::Plugin', 'getAlbum',       sub { { id => $_[0] } }],
+    spotify  => ['Plugins::Spotty::OPML',   'album',          sub { { uri => "spotify:album:$_[0]" } }],
+    bandcamp => [],
 );
 
 # How a source is written in a row's subtitle and the By service menu, where ucfirst would
@@ -57,38 +58,26 @@ sub sourceLabel {
     return $SOURCE_LABEL{$source} || ucfirst($source);
 }
 
-# Source tag or url scheme -> the prefix Material's emblems.json keys its service badge on.
-# Material (upstream d3f1d9227, 2026-09-18) badges a SlimBrowse row from the part of its
-# `extid` before the first ':'; LMS 9.1 XMLBrowser passes a feed item's extid through.
-my %EMBLEM = (
-    qobuz         => 'qobuz',
-    tidal         => 'tidal',
-    wimp          => 'wimp',
-    deezer        => 'deezer',
-    deezerpodcast => 'deezer',
-    spotify       => 'spotify',
-    bandcamp      => 'bandcamp',
-    radioparadise => 'radioparadise',
-    sounds        => 'bbc',        # BBC Sounds plays sounds:// urls
-    youtube       => 'youtube',
-    ytm           => 'ytm',
-    pandora       => 'pandora',
-);
+# Material draws a row's service badge from the part of its `extid` before the first ':', looked
+# up in its own list (emblems.json); a name not in the list gets no badge. Our source tags are its
+# names, except these two.
+my %BADGE = (deezerpodcast => 'deezer', sounds => 'bbc');
 
-# The row's extid, or undef for a row with no service badge (library, plain radio, the web).
-# The stored source decides first; a station (source 'radio') is badged from its url scheme.
+# The row's extid, or undef for the library and the web. An old station row (source 'radio') is
+# badged from its url scheme.
 # An album row with the service's own album id carries the real "<svc>:album:<id>"; any other
 # row carries the bare "<svc>:" — on a SlimBrowse row the prefix is all Material reads.
 sub extid {
     my ($e) = @_;
-    my $pfx = $EMBLEM{ $e->{source} // '' };
-    $pfx //= $EMBLEM{ lc $1 } if !defined $pfx && ($e->{url} // '') =~ m{^(\w+):};
-    return undef unless $pfx;
+    my $pfx = $e->{source} // '';
+    $pfx = ($e->{url} // '') =~ m{^(\w+):} ? lc $1 : '' if $pfx eq 'radio';
+    return undef if $pfx =~ /^(?:library|https?|)$/;
+    $pfx = $BADGE{$pfx} || $pfx;
     my $id = ref $e->{ref} eq 'HASH' ? $e->{ref}{svc_album_id} : undef;
     return ($e->{kind} // '') eq 'album' && defined $id && length $id ? "$pfx:album:$id" : "$pfx:";
 }
 
-sub isServiceSource { return $SCHEME{ $_[0] // '' } ? 1 : 0 }
+sub isServiceSource { return $SERVICE{ $_[0] // '' } ? 1 : 0 }
 
 # 'library' for a local file, the service tag for a known streaming scheme, otherwise the
 # scheme itself (http, https, sounds, …).
@@ -96,8 +85,13 @@ sub sourceFromUrl {
     my ($url) = @_;
     return 'library' unless defined $url && $url =~ m{^(\w+)://};
     my $scheme = lc $1;
-    return 'library' if $scheme eq 'file';
-    return $SCHEME{$scheme} || $scheme;
+    return $scheme eq 'file' ? 'library' : $scheme;
+}
+
+# Where a track comes from: its source, and 1 when it is streamed.
+sub trackSource {
+    my ($track, $url) = @_;
+    return $track->remote ? (sourceFromUrl($url), 1) : ('library', 0);
 }
 
 # The protocol handler's metadata for a url, always a hashref. Streaming services keep
@@ -198,19 +192,16 @@ sub isStation {
 # Describe the playing song. Returns a hash, or undef with a reason for the log when the
 # track is not something we record.
 #
-#   source, remote, url, title, artist, album, year, artwork, duration,
-#   is_station, track_total, album_key, ref (album_id + album_mbid, track_mbid, album_url for
+#   source, url, title, artist, album, year, artwork, duration,
+#   is_station, album_key, ref (album_id + album_mbid, track_mbid, album_url for
 #   libraryAlbum | svc_album_id, svc, release_type)
 sub describe {
     my ($client, $song, $track, $url) = @_;
     return (undef, 'no url') unless defined $url && length $url;
 
-    my $remote = eval { $track->can('remote') ? $track->remote : undef };
-    $remote = ($url !~ m{^file:}i && $url =~ m{^\w+://}) ? 1 : 0 unless defined $remote;
-    my $source   = $remote ? sourceFromUrl($url) : 'library';
-    my $duration = eval { $song->duration } || 0;
+    my ($source, $remote) = trackSource($track, $url);
 
-    my %d = (source => $source, remote => $remote ? 1 : 0, url => $url, ref => {});
+    my %d = (source => $source, url => $url, ref => {});
 
     if (!$remote) {
         my $alb = eval { $track->album };
@@ -218,24 +209,15 @@ sub describe {
         $d{title}  = _str(eval { $track->title });
         $d{artist} = _str(eval { $track->artistName });
         if ($alb) {
-            $d{album} = _str(eval { $alb->title });
-            my $aa = _str(eval { $alb->contributor ? $alb->contributor->name : undef });
-            $d{album_artist} = $aa if defined $aa;
-            my $y = eval { $alb->year };
-            $d{year} = $y if $y && $y =~ /^\d{4}$/;
+            %d = (%d, _albumFacts($alb));
             if (my $aid = eval { $alb->id }) {
                 $d{ref}{album_id} = $aid;
                 # The keys that outlive the row id (libraryAlbum): a rescan renumbers the album.
                 %{ $d{ref} } = (%{ $d{ref} }, _albumKeys($alb, $track));
-                $d{track_total} = eval {
-                    Slim::Schema->search('Track', { 'album.id' => $aid }, { join => 'album' })->count;
-                } || undef;
             }
-            my $art = eval { $alb->artwork };
-            $d{artwork} = "/music/$art/cover" if $art && $art !~ /^-/;
         }
         $d{artist} //= $d{album_artist};
-        $d{duration} = $duration;
+        $d{duration} = trackDuration($client, $song, $url, 0);
     }
     else {
         my $meta = playingMeta($client, $url);
@@ -326,43 +308,50 @@ sub _spotifyAlbumId {
 # Replay
 # ---------------------------------------------------------------------------
 
-# Can this service rebuild an album node here? (LL Sources::_serviceCan)
-sub serviceCan {
-    my ($source) = @_;
-    return 0 unless defined $source;
-    return 1 if $source eq 'qobuz'    && Plugins::Qobuz::Plugin->can('QobuzGetTracks');
-    return 1 if $source eq 'tidal'    && Plugins::TIDAL::Plugin->can('getAlbum');
-    return 1 if $source eq 'deezer'   && Plugins::Deezer::Plugin->can('getAlbum');
-    return 1 if $source eq 'spotify'  && Plugins::Spotty::OPML->can('album');
-    return 0;
-}
-
-# The service's own album coderef and the passthrough it expects. Each service spells the
-# id differently, and getting it wrong returns an empty album, not an error.
-# (LL Sources::_streamingAlbumNode; Bandcamp is left out because its album call needs the
-# album PAGE url, which a playing Bandcamp track does not give us.)
+# The service's call for this album's tracks, and what to pass it. Nothing when its plugin is not
+# installed, or the album has no id. (LL Sources::_streamingAlbumNode)
 sub _albumNode {
     my ($source, $albumId) = @_;
-    return undef unless serviceCan($source) && defined $albumId && length $albumId;
-    return (\&Plugins::Qobuz::Plugin::QobuzGetTracks, { album_id => $albumId }) if $source eq 'qobuz';
-    return (\&Plugins::TIDAL::Plugin::getAlbum,       { id => $albumId })       if $source eq 'tidal';
-    return (\&Plugins::Deezer::Plugin::getAlbum,      { id => $albumId })       if $source eq 'deezer';
-    # Spotty wants the full URI; a bare id matches nothing and returns no tracks.
-    return (\&Plugins::Spotty::OPML::album, { uri => "spotify:album:$albumId" }) if $source eq 'spotify';
-    return undef;
+    return unless defined $albumId && length $albumId;
+    my ($plugin, $call, $args) = @{ $SERVICE{$source} || [] } or return;
+    my $code = $plugin->can($call) or return;
+    return ($code, $args->($albumId));
 }
 
-# Does this item play? A port of LMS's own hasAudio (Slim::Control::XMLBrowser), an
-# ALLOW-list: Qobuz sends info rows ('Credits', 'Copyright', …) with no type at all, and a
-# deny-list would count them as tracks. (LL Sources::isPlayableTrack)
-sub isPlayableTrack {
-    my ($i) = @_;
-    return 0 unless ref $i eq 'HASH';
-    return 1 if $i->{play};
-    return 1 if ((($i->{type} // '') =~ /^(?:audio|playlist)$/)
-                 && ($i->{playlist} || $i->{url} || scalar @{ $i->{outline} || [] }));
-    return 1 if ref $i->{enclosure} eq 'HASH' && (($i->{enclosure}{type} // '') =~ /audio/);
-    return 0;
+# A service's page for the artist of a track, by the track's id. TIDAL's answer is a list of one, the
+# artist, who has no name when the lookup failed.
+my %ARTIST_PAGE = (
+    qobuz => sub {
+        my ($client, $cb, $id) = @_;
+        Plugins::Qobuz::Plugin::getAPIHandler($client)->getTrackInfo(sub {
+            my $artist = $_[0]{artistId} or return $cb->();
+            Plugins::Qobuz::Plugin::QobuzArtist($client, $cb, {}, { artistId => $artist });
+        }, $id);
+    },
+    tidal => sub {
+        my ($client, $cb, $id) = @_;
+        Plugins::TIDAL::Plugin::getAPIHandler($client)->track(sub {
+            my $artist = $_[0]{artist}{id} or return $cb->();
+            Plugins::TIDAL::Plugin::getArtist($client, sub { my $page = $_[0]{items}[0]; $cb->($page->{name} && $page) }, {}, { artistId => $artist });
+        }, $id);
+    },
+);
+
+# Which pages a track's service has for it: 'album', 'artist', both or none.
+sub servicePages {
+    my ($e) = @_;
+    return unless $e->{kind} eq 'track' && _albumNode($e->{source}, $e->{ref}{svc_album_id});
+    return grep { defined $e->{$_} && ($_ eq 'album' || $ARTIST_PAGE{ $e->{source} }) } qw(album artist);
+}
+
+# The rows of a track's artist page; none when the service has no answer.
+sub artistPage {
+    my ($client, $e, $cb) = @_;
+    my ($id) = $e->{url} =~ m{^\w+://(\d+)};
+    eval { $ARTIST_PAGE{ $e->{source} }->($client, sub { $cb->($_[0] && $_[0]{items} || []) }, $id); 1 } or do {
+        $log->warn("Listening History: $e->{source} artist page died: $@");
+        $cb->([]);
+    };
 }
 
 # The tracks that were actually played for an entry, as playable items. Always available,
@@ -388,6 +377,18 @@ sub _libraryTracks {
         push @items, { name => $t->title, type => 'audio', url => $t->url };
     }
     return \@items;
+}
+
+# Those of these library albums that LMS has now, by id: its own albums query, asked once for a whole
+# list. Each has disccount, release_type and compilation, where LMS knows them.
+sub libraryAlbums {
+    my @ids = grep { defined && /^\d+$/ } @_;
+    return {} unless @ids;
+    # 500 at a time: some of LMS's SQLite builds take no more than 999 in one query.
+    return { %{ libraryAlbums(splice @ids, 0, 500) }, %{ libraryAlbums(@ids) } } if @ids > 500;
+    my $req = Slim::Control::Request::executeRequest(undef,
+        ['albums', 0, scalar @ids, 'album_id:' . join(',', @ids), 'tags:qwW']);
+    return { map { $_->{id} => $_ } @{ $req->getResult('albums_loop') || [] } };
 }
 
 # ---------------------------------------------------------------------------
@@ -417,6 +418,20 @@ my $UUID = qr/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 sub _mbid {
     my ($v) = @_;
     return (defined $v && !ref $v && $v =~ $UUID) ? $v : undef;
+}
+
+# What an entry shows of a library album, from LMS's own record of it; only what LMS has.
+sub _albumFacts {
+    my ($alb) = @_;
+    my $year = eval { $alb->year };
+    my $art  = eval { $alb->artwork };
+    my %f = (
+        album        => _str(eval { $alb->title }),
+        album_artist => _str(eval { $alb->contributor ? $alb->contributor->name : undef }),
+        year         => $year && $year =~ /^\d{4}$/ ? $year : undef,
+        artwork      => $art && $art !~ /^-/ ? "/music/$art/cover" : undef,
+    );
+    return map { defined $f{$_} ? ($_ => $f{$_}) : () } keys %f;
 }
 
 # The lasting keys of a library album, and of the track played from it when there is one.
@@ -514,40 +529,34 @@ sub _nameChanges {
     my ($e, $alb) = @_;
     my %n;
     my $set = sub { my ($k, $v) = @_; $n{$k} = $v if defined $v && ($e->{$k} // '') ne $v };
-    $set->(album => _str(eval { $alb->title }));
-    my $y = eval { $alb->year };
-    $set->(year => $y) if defined $y && $y =~ /^\d{4}$/;
+    my %f = _albumFacts($alb);
+    $set->($_ => $f{$_}) for qw(album year);
     if (($e->{kind} // '') eq 'album') {
-        $set->(artist => _str(eval { $alb->contributor ? $alb->contributor->name : undef }));
+        $set->(artist => $f{album_artist});
     }
     elsif (my $t = _trackForUrl($e->{url})) {
         my $ta = eval { $t->album };
         if ($ta && (eval { $ta->id } // '') eq (eval { $alb->id } // '-')) {
             $set->(title  => _str(eval { $t->title }));
-            $set->(artist => _first(eval { $t->artistName },
-                                    eval { $alb->contributor ? $alb->contributor->name : undef }));
+            $set->(artist => _first(eval { $t->artistName }, $f{album_artist}));
         }
     }
     return %n;
 }
 
 # The live LMS album of a library entry, or undef (in list context also what was written:
-# 'relinked', 'renamed' or ''). $mode:
-#   undef    find a stale album again and write it back, names included; an entry whose album is
-#            still there is only read. No plugin caller uses it (a list render, releaseType, reads
-#            the row id alone); the suites drive the search through it.
-#   'open'   one entry being opened (resolveTracks), and
-#   'sweep'  the pass after a rescan (sweepTick): also store the lasting keys an entry recorded
-#            before them lacks, and bring its names in line with the library's.
+# 'relinked', 'renamed' or ''). A stale album is found again, lasting keys an older entry lacks are
+# stored, and its names follow the library's. For an entry being opened (resolveTracks) and the
+# pass after a rescan (sweepTick), never for a list.
 sub libraryAlbum {
-    my ($e, $mode) = @_;
+    my ($e) = @_;
     my $out = sub { return wantarray ? @_ : $_[0] };
     return $out->(undef, '') unless ref $e eq 'HASH' && ($e->{source} // '') eq 'library';
     my $ref = ref $e->{ref} eq 'HASH' ? $e->{ref} : {};
     my $old = $ref->{album_id} or return $out->(undef, '');
 
     if (my $alb = eval { Slim::Schema->find('Album', $old) }) {
-        return $out->($alb, '') unless $mode && !_scanning();
+        return $out->($alb, '') if _scanning();
         my %w;
         if (!defined $ref->{album_url}) {
             my $t;
@@ -571,11 +580,11 @@ sub libraryAlbum {
     return $out->(undef, '') unless $alb;
 
     my $new = eval { $alb->id } or return $out->(undef, '');
-    my $art = eval { $alb->artwork };
-    my %n   = _nameChanges($e, $alb);
+    my %f = _albumFacts($alb);
+    my %n = _nameChanges($e, $alb);
     my %new = (album_id => $new, _albumKeys($alb, undef), %n,
                (_mbid($ref->{track_mbid}) ? (track_mbid => $ref->{track_mbid}) : ()),
-               ($art && $art !~ /^-/ ? (artwork => "/music/$art/cover") : ()));
+               ($f{artwork} ? (artwork => $f{artwork}) : ()));
     if (_scanning()) {
         $log->info("Listening History: entry $e->{id} album $old is now $new (by $how); not stored during a scan");
         return $out->($alb, '');
@@ -594,7 +603,7 @@ sub libraryAlbum {
 # ---------------------------------------------------------------------------
 # The sweep after a rescan. A rescan is when albums are renumbered and renamed, so when LMS says
 # one has finished (['rescan', 'done'], Slim::Music::Import) every library entry is run through
-# libraryAlbum('sweep'): a stale album is found again, the names follow the library, and an entry
+# libraryAlbum: a stale album is found again, the names follow the library, and an entry
 # recorded before the lasting keys gains them. Also once after startup, for a scan that finished
 # while the plugin was not running. SWEEP_BATCH entries per tick, SWEEP_GAP seconds apart, so the
 # server never stalls; while a scan runs it waits and carries on from where it was.
@@ -638,7 +647,7 @@ sub sweepTick {
     for my $e (@$rows) {
         $SWEEP{after} = $e->{id};
         $SWEEP{seen}++;
-        my (undef, $what) = eval { libraryAlbum($e, 'sweep') };
+        my (undef, $what) = eval { libraryAlbum($e) };
         $log->error("Listening History: checking entry $e->{id} failed: $@") if $@;
         $SWEEP{relinked}++ if ($what // '') eq 'relinked';
         $SWEEP{renamed}++  if ($what // '') eq 'renamed';
@@ -654,7 +663,7 @@ sub resolveTracks {
     my $ref = $entry->{ref} || {};
 
     if ($entry->{source} eq 'library' && $ref->{album_id}) {
-        my $alb   = libraryAlbum($entry, 'open');
+        my $alb   = libraryAlbum($entry);
         my $items = $alb ? _libraryTracks(eval { $alb->id }) : [];
         return $cb->(@$items ? $items : playedTracks($entry));
     }
@@ -669,7 +678,8 @@ sub resolveTracks {
         # Qobuz, TIDAL and Deezer answer { items => [...] }; others a bare arrayref.
         my $items = ref $res eq 'HASH'  ? ($res->{items} || [])
                   : ref $res eq 'ARRAY' ? $res : [];
-        my @tracks = grep { isPlayableTrack($_) } @$items;
+        # Only what LMS can play: Qobuz sends info rows too ('Credits', 'Copyright', …).
+        my @tracks = grep { Slim::Control::XMLBrowser::hasAudio($_) } @$items;
         unless (@tracks) {
             $log->warn("Listening History: $entry->{source} returned no tracks for album "
                 . "$ref->{svc_album_id} — playing the tracks that were recorded");
@@ -689,25 +699,16 @@ sub resolveTracks {
 # (Simon, 2026-09-19: "By release … break them down like LMS"). Upper-case, as LMS stores them.
 # ---------------------------------------------------------------------------
 
-# The type of a stored entry's release. The LIBRARY is read live from LMS, so every entry
-# already in the history has one and a retag + rescan moves it. This is a list render (By release
-# asks it of every release), so it reads the row id and nothing more: an album a rescan renumbered
-# is found again by the sweep after that rescan, or by opening the entry (libraryAlbum), and until
-# then its release reads as the stored type or ALBUM. Searching here cost a handful of queries per
-# stale release on every By release view, all through a rescan (nothing is stored while it runs)
-# and forever for an album that has left the library. QOBUZ is what fetchReleaseType
-# stored when it played. Nothing else states a type (Tidal, Deezer and Spotify only through
-# their plugins' internals — declined fleet-wide, see the streaming-service-apis note), so
-# everything else is ALBUM, which is also what Material assumes for a release with no type.
+# The type of an entry's release. A LIBRARY album's is what LMS says now ($albums: libraryAlbums),
+# with Material's rule (browse-resp.js) that a compilation with no type, or ALBUM, is a COMPILATION.
+# QOBUZ's is what fetchReleaseType stored when it played. No other service states one, so the rest
+# are ALBUM, as Material assumes; so is a library album LMS no longer has under that id (a list does
+# not search for it: the sweep after a rescan does, or opening the entry).
 sub releaseType {
-    my ($e) = @_;
-    return 'ALBUM' unless ref $e eq 'HASH';
-    my $ref = ref $e->{ref} eq 'HASH' ? $e->{ref} : {};
-    if (($e->{source} // '') eq 'library' && $ref->{album_id}) {
-        my $t = _libraryReleaseType(scalar eval { Slim::Schema->find('Album', $ref->{album_id}) });
-        return $t if $t;
-    }
-    return _normType($ref->{release_type}) || 'ALBUM';
+    my ($e, $albums) = @_;
+    my $alb = $e->{source} eq 'library' ? $albums->{ $e->{ref}{album_id} // '' } : undef;
+    my $type = _normType($alb ? $alb->{release_type} : undef) || _normType($e->{ref}{release_type}) || 'ALBUM';
+    return $alb && $alb->{compilation} && $type eq 'ALBUM' ? 'COMPILATION' : $type;
 }
 
 # A service's own spelling of an LMS type. Qobuz's album object says `epmini` for an EP (its
@@ -724,16 +725,6 @@ sub _normType {
     return $TYPE_ALIAS{$t} // $t;
 }
 
-# LMS 8.4+ `albums.release_type`. Material's rule (browse-resp.js): a compilation whose type is
-# ALBUM, or has none, groups as COMPILATION.
-sub _libraryReleaseType {
-    my ($alb) = @_;
-    return undef unless $alb;
-    my $t = _normType(eval { $alb->release_type });
-    return 'COMPILATION' if eval { $alb->compilation } && (!$t || $t eq 'ALBUM');
-    return $t;
-}
-
 # The order Material lists release types in (browse-resp.js RELEASE_TYPES); any other type
 # follows, A–Z.
 my @TYPE_ORDER = qw(ALBUM EP BOXSET BESTOF COMPILATION SINGLE APPEARANCE);
@@ -743,25 +734,11 @@ sub sortReleaseTypes {
     return sort { ($TYPE_RANK{$a} // @TYPE_ORDER) <=> ($TYPE_RANK{$b} // @TYPE_ORDER) || $a cmp $b } @_;
 }
 
-# The plural name LMS gives a type: "Albums", "EPs", "Singles". LMS's own
-# Slim::Schema::Album::releaseTypeName (8.4+) — the name its library uses — when it is there;
-# otherwise the same lookup, copied: RELEASE_TYPE_<T>S, RELEASE_TYPE_CUSTOM_<T>, <T>S,
-# RELEASE_TYPE_<T>, <T> — the first that exists and is not empty (RELEASE_TYPE_ALBUMS is empty,
-# so ALBUM lands on ALBUMS) — else the type spelled out.
+# LMS's own plural name for a type: "Albums", "EPs", "Singles". A type it has no name for comes
+# back as it was sent, so it is sent spelled out.
 sub releaseTypeLabel {
     my ($client, $type) = @_;
-    $type //= '';
-    if (Slim::Schema::Album->can('releaseTypeName')) {
-        my $name = eval { Slim::Schema::Album->releaseTypeName($type, $client) };
-        return $name if defined $name && length $name && $name ne $type;
-    }
-    (my $tok = uc $type) =~ s/[^A-Z_0-9]/_/g;
-    for my $s ("RELEASE_TYPE_${tok}S", "RELEASE_TYPE_CUSTOM_$tok", "${tok}S", "RELEASE_TYPE_$tok", $tok) {
-        next unless Slim::Utils::Strings::stringExists($s);
-        my $name = cstring($client, $s);
-        return $name if defined $name && length $name;
-    }
-    return join ' ', map { ucfirst lc } split /\s+/, $type;
+    return Slim::Schema::Album->releaseTypeName(join(' ', map { ucfirst lc } split /\s+/, $type), $client);
 }
 
 # Ask Qobuz for a release's type: its album object states album / ep / single (LL

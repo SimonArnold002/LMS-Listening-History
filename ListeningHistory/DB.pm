@@ -177,8 +177,9 @@ sub _txn {
 # Writes
 # ---------------------------------------------------------------------------
 
+# (track_total, in the table, is no longer filled in)
 my @ENTRY_COLS = qw(kind source player_id player_name artist album title year artwork url
-                    album_key track_total tracks_played ref_json started_at played_at);
+                    album_key tracks_played ref_json started_at played_at);
 
 # A new entry and its first play, in one transaction. Returns the entry id, or undef.
 sub addEntry {
@@ -217,10 +218,9 @@ sub addToEntry {
         if ($promote) {
             $h->do(q{UPDATE entries SET kind = 'album', title = NULL,
                         artist = COALESCE(?, artist), album = COALESCE(?, album),
-                        year = COALESCE(?, year), artwork = COALESCE(?, artwork),
-                        track_total = COALESCE(?, track_total), ref_json = ?
+                        year = COALESCE(?, year), artwork = COALESCE(?, artwork), ref_json = ?
                      WHERE id = ?},
-                undef, @{$promote}{qw(artist album year artwork track_total)},
+                undef, @{$promote}{qw(artist album year artwork)},
                 $JSON->encode($promote->{ref} || {}), $id);
         }
         $ok = 1;
@@ -317,14 +317,21 @@ sub purge {
 # ---------------------------------------------------------------------------
 # Reads. Every entry read goes through _entries so the order and decoding live in one place.
 # ---------------------------------------------------------------------------
-sub _entries {
-    my ($where, $binds, $limit) = @_;
+
+# The rows a query returns, as hashes; none, and a line in the log, when it fails.
+sub _rows {
+    my ($sql, @binds) = @_;
     my $h = dbh() or return [];
-    my $sql = 'SELECT * FROM entries' . ($where ? " WHERE $where" : '')
-            . ' ORDER BY played_at DESC, id DESC LIMIT ?';
-    my $rows = eval { $h->selectall_arrayref($sql, { Slice => {} }, @{ $binds || [] }, $limit || LIST_CAP) };
+    my $rows = eval { $h->selectall_arrayref($sql, { Slice => {} }, @binds) };
     $log->error("Listening History: read failed: $@") if $@;
-    return [ map { _decode($_) } @{ $rows || [] } ];
+    return $rows || [];
+}
+
+sub _entries {
+    my ($where, $binds, $limit, $order) = @_;
+    my $sql = 'SELECT * FROM entries' . ($where ? " WHERE $where" : '')
+            . ' ORDER BY ' . ($order || 'played_at DESC, id DESC') . ' LIMIT ?';
+    return [ map { _decode($_) } @{ _rows($sql, @{ $binds || [] }, $limit || LIST_CAP) } ];
 }
 
 sub _decode {
@@ -361,10 +368,8 @@ sub forRange {
 sub countRange {
     my ($from, $to) = @_;
     return 0 unless defined $from && defined $to && $from =~ /^\d+$/ && $to =~ /^\d+$/;
-    my $h = dbh() or return 0;
-    my ($n) = eval { $h->selectrow_array(
-        'SELECT COUNT(*) FROM entries WHERE played_at >= ? AND played_at < ?', undef, $from, $to) };
-    return $n // 0;
+    my $rows = _rows('SELECT COUNT(*) AS n FROM entries WHERE played_at >= ? AND played_at < ?', $from, $to);
+    return @$rows ? $rows->[0]{n} : 0;
 }
 
 sub forAlbum {
@@ -399,95 +404,74 @@ sub search {
 # neither repeats nor is skipped.
 sub libraryAfter {
     my ($afterId, $limit) = @_;
-    my $h = dbh() or return [];
-    my $rows = eval { $h->selectall_arrayref(
-        q{SELECT * FROM entries WHERE source = 'library' AND id > ? ORDER BY id LIMIT ?},
-        { Slice => {} }, ($afterId // 0) + 0, $limit || 25) };
-    $log->error("Listening History: read failed: $@") if $@;
-    return [ map { _decode($_) } @{ $rows || [] } ];
+    return _entries(q{source = 'library' AND id > ?}, [$afterId], $limit, 'id');
 }
 
 # The tracks that were played for an entry, in the order they were played.
 sub plays {
     my ($id) = @_;
-    my $h = dbh() or return [];
-    return eval {
-        $h->selectall_arrayref('SELECT * FROM plays WHERE entry_id = ? ORDER BY played_at, id',
-            { Slice => {} }, $id);
-    } || [];
+    return _rows('SELECT * FROM plays WHERE entry_id = ? ORDER BY played_at, id', $id);
 }
 
 # ---------------------------------------------------------------------------
 # Browse indexes. Each returns [ { key fields…, n => count } ] for a menu level.
 # ---------------------------------------------------------------------------
-sub _index {
-    my ($sql, @binds) = @_;
-    my $h = dbh() or return [];
-    my $rows = eval { $h->selectall_arrayref($sql, { Slice => {} }, @binds) };
-    $log->error("Listening History: index read failed: $@") if $@;
-    return $rows || [];
+
+# The years, months or days that have entries, newest first. Each is the first $length characters of
+# a local date (YYYY-MM-DD), returned as $name; $in keeps only the dates that start with it.
+sub _dates {
+    my ($name, $length, $in) = @_;
+    my $date = q{strftime('%Y-%m-%d', played_at, 'unixepoch', 'localtime')};
+    return _rows("SELECT substr($date, 1, $length) AS $name, COUNT(*) AS n FROM entries
+                  WHERE $date LIKE ? GROUP BY $name ORDER BY $name DESC", ($in // '') . '%');
 }
 
-sub years {
-    return _index(q{SELECT strftime('%Y', played_at, 'unixepoch', 'localtime') AS y,
-                           COUNT(*) AS n
-                    FROM entries GROUP BY y ORDER BY y DESC});
-}
+sub years { return _dates('y', 4) }
 
-# Every month with entries, or only those of one year ('YYYY').
+# The months of one year ('YYYY').
 sub months {
     my ($year) = @_;
-    return [] if defined $year && $year !~ /^\d{4}$/;
-    return _index(q{SELECT strftime('%Y-%m', played_at, 'unixepoch', 'localtime') AS ym,
-                           COUNT(*) AS n
-                    FROM entries GROUP BY ym ORDER BY ym DESC}) unless defined $year;
-    return _index(q{SELECT strftime('%Y-%m', played_at, 'unixepoch', 'localtime') AS ym,
-                           COUNT(*) AS n
-                    FROM entries
-                    WHERE strftime('%Y', played_at, 'unixepoch', 'localtime') = ?
-                    GROUP BY ym ORDER BY ym DESC}, $year);
+    return [] unless defined $year && $year =~ /^\d{4}$/;
+    return _dates('ym', 7, $year);
 }
 
+# The days of one month ('YYYY-MM').
 sub days {
     my ($ym) = @_;
     return [] unless defined $ym && $ym =~ /^\d{4}-\d\d$/;
-    return _index(q{SELECT strftime('%Y-%m-%d', played_at, 'unixepoch', 'localtime') AS ymd,
-                           COUNT(*) AS n
-                    FROM entries
-                    WHERE strftime('%Y-%m', played_at, 'unixepoch', 'localtime') = ?
-                    GROUP BY ymd ORDER BY ymd DESC}, $ym);
+    return _dates('ymd', 10, $ym);
 }
 
 sub artists {
-    return _index(q{SELECT MIN(artist) AS artist, COUNT(*) AS n FROM entries
+    return _rows(q{SELECT MIN(artist) AS artist, COUNT(*) AS n FROM entries
                     WHERE artist IS NOT NULL AND artist <> ''
                     GROUP BY artist COLLATE NOCASE ORDER BY artist COLLATE NOCASE});
 }
 
-# `last_id` is the group's most recent entry, which the By album tile takes its service
-# badge from (a group can mix sources; the latest play is the one shown).
+# Every release, with its most recent entry's kind, source, url and ref: the release's type and
+# service badge come from those (a release can be played from several places).
 sub albums {
-    return _index(q{SELECT g.*,
-                           (SELECT x.id FROM entries x
-                            WHERE x.album = g.album COLLATE NOCASE
-                              AND COALESCE(x.artist, '') = g.artist COLLATE NOCASE
-                              AND x.kind <> 'station'
-                            ORDER BY x.played_at DESC, x.id DESC LIMIT 1) AS last_id
-                    FROM (SELECT MIN(album) AS album, MIN(COALESCE(artist, '')) AS artist,
-                                 MAX(artwork) AS artwork, COUNT(*) AS n FROM entries
-                          WHERE album IS NOT NULL AND album <> '' AND kind <> 'station'
-                          GROUP BY album COLLATE NOCASE, COALESCE(artist, '') COLLATE NOCASE) g
-                    ORDER BY g.album COLLATE NOCASE, g.artist COLLATE NOCASE});
+    return [ map { _decode($_) } @{ _rows(q{
+        SELECT g.album, g.artist, g.artwork, e.kind, e.source, e.url, e.ref_json
+        FROM (SELECT MIN(album) AS album, MIN(COALESCE(artist, '')) AS artist, MAX(artwork) AS artwork FROM entries
+              WHERE album IS NOT NULL AND album <> '' AND kind <> 'station'
+              GROUP BY album COLLATE NOCASE, COALESCE(artist, '') COLLATE NOCASE) g
+        JOIN entries e ON e.id = (SELECT x.id FROM entries x
+                                  WHERE x.album = g.album COLLATE NOCASE
+                                    AND COALESCE(x.artist, '') = g.artist COLLATE NOCASE
+                                    AND x.kind <> 'station'
+                                  ORDER BY x.played_at DESC, x.id DESC LIMIT 1)
+        ORDER BY g.album COLLATE NOCASE, g.artist COLLATE NOCASE}) } ];
 }
 
 sub services {
-    return _index(q{SELECT source, COUNT(*) AS n FROM entries GROUP BY source ORDER BY source});
+    return _rows(q{SELECT source, COUNT(*) AS n FROM entries GROUP BY source ORDER BY source});
 }
 
 # One row per player, named by the name it had on its most recent entry (a player can be
 # renamed; the id is what identifies it).
 sub players {
-    return _index(q{SELECT e.player_id AS player_id, COUNT(*) AS n,
+    return _rows(q{SELECT e.player_id AS player_id, COUNT(*) AS n,
                            (SELECT player_name FROM entries x WHERE x.player_id = e.player_id
                             ORDER BY x.played_at DESC, x.id DESC LIMIT 1) AS player_name
                     FROM entries e WHERE e.player_id IS NOT NULL

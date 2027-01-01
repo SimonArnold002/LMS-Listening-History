@@ -89,7 +89,7 @@ sub _onChange {
     if ($request->isCommand([['playlist'], ['pause']])) {
         if ($request->getParam('_newvalue')) {
             $paused{$cid} ||= { at => time(), url => eval { $client->playingSong->track->url },
-                                pos => _position($client) };
+                                pos => eval { $client->controller->playingSongElapsed } };
         }
         else {
             _unpause($cid);
@@ -132,10 +132,8 @@ sub _onChange {
         return if $s && $s->{urls} && $s->{urls}{$url};
     }
 
-    my $remote = eval { $track->can('remote') ? $track->remote : undef };
-    $remote = ($url !~ m{^file:}i && $url =~ m{^\w+://}) ? 1 : 0 unless defined $remote;
-    my $source  = $remote ? Plugins::ListeningHistory::Sources::sourceFromUrl($url) : 'library';
-    my $dur     = _duration($client, $song, $url, $remote);
+    my ($source, $remote) = Plugins::ListeningHistory::Sources::trackSource($track, $url);
+    my $dur     = Plugins::ListeningHistory::Sources::trackDuration($client, $song, $url, $remote);
     my $station = Plugins::ListeningHistory::Sources::isStation($source, $dur, $remote);
 
     # A radio stream announces each new song title as a newsong on the SAME url. That is not a new
@@ -155,7 +153,7 @@ sub _onChange {
         url        => $url,
         target     => $station ? 0 : _target($dur),
         from       => 0,      # seconds credited before the current stream (a resume)
-        base       => eval { $song->startOffset } || 0,   # where the current stream began in the track
+        base       => $from,  # where the current stream began in the track
         started_at => time(),
         station    => $station,
         remote     => $remote,
@@ -166,7 +164,7 @@ sub _onChange {
     # counts from the start of the STREAM, not the track, so it is the resume point, startOffset,
     # that comes off the target. Only here and on a resume from pause (above): a seek also starts
     # a new stream and a newsong, and must still be listened through.
-    $info->{from} = eval { $song->startOffset } || 0 if $first;
+    $info->{from} = $from if $first;
 
     _arm($client, $info, _owed($info) || FALLBACK_SECS);
     return;
@@ -179,15 +177,6 @@ sub _arm {
     $pending{ $client->id } = $info;
     Slim::Utils::Timers::setTimer($client, time() + $wait, \&_markTick, $info);
     return;
-}
-
-# Where in the track the player is, in seconds: LMS's own position (what _Pause stores as the
-# resume time), else the stream's start point plus its elapsed.
-sub _position {
-    my ($client) = @_;
-    my $pos = eval { $client->controller->playingSongElapsed };
-    return $pos if defined $pos;
-    return (eval { $client->playingSong->startOffset } || 0) + (eval { $client->songElapsedSeconds } || 0);
 }
 
 # Stream seconds still owed before the mark counts: the target, less what was heard before this
@@ -254,7 +243,7 @@ sub _markTick {
     # LMS still holding the previous song's length). A stream armed as a station that has learnt a
     # length is a TRACK (a podcast episode, an http file): hand it to the 90% rule, or a skip one
     # minute in would be recorded as played.
-    my $dur = _duration($client, $song, $info->{url}, $info->{remote});
+    my $dur = Plugins::ListeningHistory::Sources::trackDuration($client, $song, $info->{url}, $info->{remote});
     if ($dur > 0) {
         $info->{station} = 0;
         $info->{target}  = _target($dur);
@@ -273,13 +262,6 @@ sub _markTick {
     eval { _record($client, $info); 1 }
         or $log->error("Listening History: recording a play failed: $@");
     return;
-}
-
-# The track's length in seconds, 0 if unknown: Sources::trackDuration, the same figure describe()
-# records, so the timer here and the record there agree about what is a station.
-sub _duration {
-    my ($client, $song, $url, $remote) = @_;
-    return Plugins::ListeningHistory::Sources::trackDuration($client, $song, $url, $remote);
 }
 
 sub _target {
@@ -363,7 +345,6 @@ sub _record {
             album       => $d->{album},
             year        => $d->{year},
             artwork     => $d->{artwork},
-            track_total => $d->{track_total},
             ref         => $d->{ref},
         } : undef;
 
@@ -389,7 +370,6 @@ sub _record {
         artwork     => $d->{artwork},
         url         => $d->{url},
         album_key   => $d->{album_key},
-        track_total => $d->{track_total},
         ref         => $d->{ref},
         played_at   => $now,
     }, $play) or return;
