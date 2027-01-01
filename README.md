@@ -15,7 +15,7 @@ Tested on LMS 9.x with the **Material Skin**.
 | **Library and streaming** | Local files and any streaming service, in one history | The service's own plugin |
 | **Looks like LMS** | An album reads album over artist, a single track reads track and album over artist, and streaming entries carry the service's badge on the artwork | Badge: a Material Skin newer than 6.4.9 |
 | **Plays again** | Tap an entry to play it: a whole album or the single track | The service's own plugin |
-| **Material home shelf** | A *Listening History* row of your latest 50 entries on the home screen | Material Skin |
+| **Material home shelf** | A *Listening History* row of your latest 50 entries on the home screen, with multi-disc albums marked | Material Skin (marks: 6.5.1 or newer) |
 | **Look further back** | Browse by date, artist, release, service or player, or search by text, a date, a year or a range of either | Nothing |
 | **Sort any list** | Newest first, artist A–Z or album A–Z | Nothing |
 | **Keeps up with your library** | After a rescan, retag or move, library entries find their album again and take its current names | Nothing |
@@ -97,8 +97,8 @@ Type a **year**, like `2025`, or a range of years, like `2024 - 2025`, and the f
 
 ### Playing an entry
 
-- **Album**: plays the whole album. If the library or service can't provide the full album (Deezer and some others don't identify albums during playback), it plays the tracks you actually heard, in the order you heard them.
-- **Track**: plays that track.
+- **Album**: plays the whole album. Opening a library album shows LMS's own album page on Material Skin 6.5.1 or newer. If the library or service can't provide the full album (Deezer and some others don't identify albums during playback), it plays the tracks you actually heard, in the order you heard them.
+- **Track**: plays that track. For a streamed track, **… → More** also leads to its album on the service and, on Qobuz and TIDAL, to its artist.
 - **A station** recorded by an earlier version: plays the station.
 
 Use the row's **… → More → Remove from history** to delete an entry.

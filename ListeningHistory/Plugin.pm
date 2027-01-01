@@ -37,6 +37,10 @@ $prefs->init({
     retention_days   => 0,    # remove entries older than this; 0 keeps everything
     sort             => 'date', # entry-list order: date | artist | album (the view's sort row)
 });
+# LMS refuses a number outside these, and its settings page says so.
+$prefs->setValidate({ validator => 'intlimit', low => 10, high => 100 },   'played_threshold');
+$prefs->setValidate({ validator => 'intlimit', low => 1,  high => 1440 },  'session_gap_min');
+$prefs->setValidate({ validator => 'intlimit', low => 0,  high => 36500 }, 'retention_days');
 
 sub initPlugin {
     my $class = shift;
@@ -115,8 +119,21 @@ sub _contextMenuQuery {
         do => { player => 0, cmd => ['listeninghistory', 'remove'], params => { id => $id } },
     });
     $request->addResultLoop('item_loop', 0, 'nextWindow', 'parent');
+    # A streamed track's album and artist, named "Album: …" and "Artist: …" as LMS names them:
+    # Material's "Go to release" and "Go to artist" look for these here.
+    my $e = Plugins::ListeningHistory::DB::get($id);
+    my $n = 1;
+    for my $type ($e ? Plugins::ListeningHistory::Sources::servicePages($e) : ()) {
+        $request->addResultLoop('item_loop', $n, 'text',
+            cstring($client, uc $type) . cstring($client, 'COLON') . ' ' . $e->{$type});
+        $request->addResultLoop('item_loop', $n, 'type', 'link');   # or Material takes it for plain text
+        $request->addResultLoop('item_loop', $n++, 'actions', {
+            go => { player => 0, cmd => ['listeninghistory', 'items'],
+                    params => { menu => 'listeninghistory', type => $type, entry => $id } },
+        });
+    }
     $request->addResult('offset', 0);
-    $request->addResult('count', 1);
+    $request->addResult('count', $n);
     $request->setStatusDone;
     return;
 }

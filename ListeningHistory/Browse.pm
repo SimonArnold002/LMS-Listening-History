@@ -5,7 +5,8 @@ package Plugins::ListeningHistory::Browse;
 #
 # A history row is directly playable:
 #   album    type => 'playlist' + a coderef that rebuilds the album (Sources::resolveTracks),
-#            which is what gives Material Play / Play next / Add on it
+#            which is what gives Material Play / Play next / Add on it. One that is in the
+#            library opens as LMS's own album page (itemActions → items)
 #   track    type => 'audio' with the stored play url
 #   station  type => 'audio' with the station url
 # Each carries itemActions → info, the "…" → More menu (Remove from history).
@@ -15,7 +16,6 @@ use warnings;
 
 use POSIX ();
 
-use Slim::Utils::Log;
 use Slim::Utils::Prefs;
 use Slim::Utils::Strings qw(cstring);
 
@@ -44,7 +44,6 @@ my %SORT_LABEL = (date => 'PLUGIN_LH_SORT_DATE', artist => 'PLUGIN_LH_SORT_ARTIS
 use constant SHELF_SIZE => 50;
 
 
-my $log   = logger('plugin.listeninghistory');
 my $prefs = preferences('plugin.listeninghistory');
 
 # ---------------------------------------------------------------------------
@@ -52,19 +51,11 @@ my $prefs = preferences('plugin.listeninghistory');
 # ---------------------------------------------------------------------------
 sub topLevel {
     my ($client, $cb, $args) = @_;
-    my $params = (ref $args->{params} eq 'HASH') ? $args->{params} : {};
-
-    # A search submitted by Material arrives as a `search` param on the app's own command.
-    # Gated on item_id being ABSENT: a positional walk into the search row sends both, and
-    # is the legacy path _legacySearch handles. (Search Hub's pattern.)
-    my $q = $params->{search};
-    if (defined $q && !ref $q && length $q && !defined $params->{item_id}) {
-        return _searchResults($client, $cb, $q);
-    }
-
+    return _servicePage($client, $cb, $args) if $args->{params}{entry};
     $cb->({ items => [
         _link($client, 'PLUGIN_LH_RECENT',    I_RECENT, \&_recent),
-        _searchRow($client, $params->{features}),
+        # LMS's standard search row: a result's id then says it came from this search.
+        { name => cstring($client, 'PLUGIN_LH_SEARCH'), type => 'search', image => I_SEARCH, url => \&_search },
         _link($client, 'PLUGIN_LH_BY_DATE',   I_DATE,   \&_dates),
         _link($client, 'PLUGIN_LH_BY_ARTIST', I_ARTIST, \&_artists),
         _link($client, 'PLUGIN_LH_BY_RELEASE', I_ALBUM, \&_releases),
@@ -90,32 +81,13 @@ sub _link {
     };
 }
 
-sub _searchRow {
-    my ($client, $features) = @_;
-    $features //= '';
-    return {
-        name        => cstring($client, 'PLUGIN_LH_SEARCH'),
-        type        => 'search',
-        image       => I_SEARCH,
-        itemActions => { items => { command => ['listeninghistory', 'items'],
-            fixedParams => { search => '__TAGGEDINPUT__',
-                (length $features ? (features => $features) : ()) } } },
-        url         => \&_legacySearch,
-    };
-}
-
-# Legacy (Default / Classic skin) walk: the text arrives as $args->{search}.
-sub _legacySearch {
-    my ($client, $cb, $args) = @_;
-    _searchResults($client, $cb, $args->{search});
-}
-
 # A search that is a date, or a range of two dates, lists what was played on those days.
 # A year, or a range of two years, is ALSO a text search — "1989" and "The 1975" are names —
 # so it answers with a "Played in 2025 (n)" row that opens that year, above the text matches
 # (Simon, 2026-09-19). Anything else is a text search.
-sub _searchResults {
-    my ($client, $cb, $term) = @_;
+sub _search {
+    my ($client, $cb, $args) = @_;
+    my $term = $args->{search};
     my ($from, $to) = parseDateSearch($term);
     return _entryList($client, $cb, Plugins::ListeningHistory::DB::forRange($from, $to), 'PLUGIN_LH_NO_RESULTS')
         if defined $from;
@@ -226,16 +198,35 @@ sub _recent {
 sub homeShelf {
     my ($client, $cb) = @_;
     my $rows = Plugins::ListeningHistory::DB::recent(SHELF_SIZE);
-    $cb->({ items => [ map { entryRow($client, $_) } @$rows ] });
+    $cb->({ items => _entryRows($client, $rows) });
+}
+
+# The rows of a list of entries. Which of its library albums LMS still has is asked once, for all.
+# Not before Material 6.5.1 (registerPluginJS): a row that opens LMS's album page came up empty there.
+sub _entryRows {
+    my ($client, $rows) = @_;
+    my $albums = Plugins::MaterialSkin::Plugin->can('registerPluginJS')
+        ? _libraryAlbums(grep { $_->{kind} eq 'album' } @$rows)
+        : {};
+    return [ map { entryRow($client, $_, $albums) } @$rows ];
+}
+
+# What LMS has of the library albums among these entries or releases, asked once for all of them.
+sub _libraryAlbums {
+    return Plugins::ListeningHistory::Sources::libraryAlbums(
+        map { $_->{ref}{album_id} } grep { $_->{source} eq 'library' } @_);
+}
+
+# Answers with these rows, or one line saying there are none.
+sub _menu {
+    my ($client, $cb, $items, $emptyStr) = @_;
+    $cb->({ items => @$items ? $items : [{ name => cstring($client, $emptyStr || 'PLUGIN_LH_EMPTY'), type => 'text' }] });
 }
 
 sub _entryList {
     my ($client, $cb, $rows, $emptyStr) = @_;
-    unless (@$rows) {
-        return $cb->({ items => [{ name => cstring($client, $emptyStr || 'PLUGIN_LH_EMPTY'),
-                                   type => 'text' }] });
-    }
-    my @items = (_sortRow($client), map { entryRow($client, $_) } @{ sortEntries($rows, _sortMode()) });
+    return _menu($client, $cb, [], $emptyStr) unless @$rows;
+    my @items = (_sortRow($client), @{ _entryRows($client, sortEntries($rows, _sortMode())) });
     if (@$rows >= Plugins::ListeningHistory::DB::LIST_CAP()) {
         push @items, { type => 'text',
             name => sprintf(cstring($client, 'PLUGIN_LH_TRUNCATED'), scalar @$rows) };
@@ -339,7 +330,7 @@ sub _months {
     my ($client, $cb, $args, $pt) = @_;
     my ($from, $to, $year) = parseYearSearch($pt->{y});
     my $months = Plugins::ListeningHistory::DB::months($pt->{y});
-    return _entryList($client, $cb, []) unless defined $from && @$months;
+    return _menu($client, $cb, []) unless defined $from && @$months;
     my $n = 0;
     $n += $_->{n} for @$months;
     my @items = (_rangeLink($client, 'PLUGIN_LH_ALL_OF', $year, $n, $from, $to));
@@ -360,8 +351,7 @@ sub _days {
         $label =~ s/\s+/ /g;
         push @items, _link($client, \"$label ($d->{n})", I_DATE, \&_day, { ymd => $d->{ymd} });
     }
-    return _entryList($client, $cb, []) unless @items;
-    $cb->({ items => \@items });
+    _menu($client, $cb, \@items);
 }
 
 sub _day {
@@ -384,8 +374,7 @@ sub _artists {
     my @items = map {
         _link($client, \"$_->{artist} ($_->{n})", I_ARTIST, \&_artist, { artist => $_->{artist} })
     } @{ Plugins::ListeningHistory::DB::artists() };
-    return _entryList($client, $cb, []) unless @items;
-    $cb->({ items => \@items });
+    _menu($client, $cb, \@items);
 }
 
 sub _artist {
@@ -397,11 +386,10 @@ sub _artist {
 # ordered as LMS / Material name and order them — each opening its releases (Simon,
 # 2026-09-19). A release's type is that of its most recent play (Sources::releaseType).
 sub _releaseGroups {
+    my $releases = Plugins::ListeningHistory::DB::albums();
+    my $albums   = _libraryAlbums(@$releases);
     my %by;
-    for my $g (@{ Plugins::ListeningHistory::DB::albums() }) {
-        $g->{last} = Plugins::ListeningHistory::DB::get($g->{last_id});
-        push @{ $by{ Plugins::ListeningHistory::Sources::releaseType($g->{last}) } }, $g;
-    }
+    push @{ $by{ Plugins::ListeningHistory::Sources::releaseType($_, $albums) } }, $_ for @$releases;
     return \%by;
 }
 
@@ -412,8 +400,7 @@ sub _releases {
         my $name = Plugins::ListeningHistory::Sources::releaseTypeLabel($client, $_) . ' (' . scalar(@{ $by->{$_} }) . ')';
         _link($client, \$name, I_ALBUM, \&_releaseList, { type => $_ })
     } Plugins::ListeningHistory::Sources::sortReleaseTypes(keys %$by);
-    return _entryList($client, $cb, []) unless @items;
-    $cb->({ items => \@items });
+    _menu($client, $cb, \@items);
 }
 
 # A release tile reads like any release in LMS — the album over the artist, no count — and
@@ -424,12 +411,11 @@ sub _releaseList {
         my $item = _link($client, \$_->{album}, $_->{artwork} || I_ALBUM, \&_album,
             { album => $_->{album}, artist => $_->{artist} });
         %$item = (%$item, _titled($client, $_->{album}, $_->{artist}));
-        my $extid = $_->{last} ? Plugins::ListeningHistory::Sources::extid($_->{last}) : undef;
+        my $extid = Plugins::ListeningHistory::Sources::extid($_);
         $item->{extid} = $extid if defined $extid;
         $item
     } @{ _releaseGroups()->{ $pt->{type} // '' } || [] };
-    return _entryList($client, $cb, []) unless @items;
-    $cb->({ items => \@items });
+    _menu($client, $cb, \@items);
 }
 
 sub _album {
@@ -449,12 +435,11 @@ sub _services {
         $n{$label} += $_->{n};
         push @{ $src{$label} }, $_->{source};
     }
-    return _entryList($client, $cb, []) unless %n;
     my @items = map {
         my $name = "$_ ($n{$_})";
         _link($client, \$name, I_SERVICE, \&_service, { sources => $src{$_} })
     } sort { lc $a cmp lc $b || $a cmp $b } keys %n;
-    $cb->({ items => \@items });
+    _menu($client, $cb, \@items);
 }
 
 sub _service {
@@ -468,8 +453,7 @@ sub _players {
         my $label = ($_->{player_name} // $_->{player_id}) . " ($_->{n})";
         _link($client, \$label, I_PLAYER, \&_player, { player_id => $_->{player_id} })
     } @{ Plugins::ListeningHistory::DB::players() };
-    return _entryList($client, $cb, []) unless @items;
-    $cb->({ items => \@items });
+    _menu($client, $cb, \@items);
 }
 
 sub _player {
@@ -477,11 +461,27 @@ sub _player {
     _entryList($client, $cb, Plugins::ListeningHistory::DB::forPlayer($pt->{player_id}));
 }
 
+# The album or artist page of a streamed track, opened from its row's menu (Plugin::_contextMenuQuery).
+# LMS sends `query` back with every row of the page, so opening or playing one starts from here again.
+sub _servicePage {
+    my ($client, $cb, $args) = @_;
+    my %q = map { $_ => $args->{params}{$_} } qw(type entry);
+    my $open = $q{type} eq 'artist' ? \&_entryArtist : \&_entryTracks;
+    $open->($client, sub { $cb->({ %{ $_[0] }, query => \%q }) }, $args, { id => $q{entry} });
+}
+
+sub _entryArtist {
+    my ($client, $cb, $args, $pt) = @_;
+    my $e = Plugins::ListeningHistory::DB::get($pt->{id}) or return _menu($client, $cb, []);
+    Plugins::ListeningHistory::Sources::artistPage($client, $e, sub { $cb->({ items => $_[0] }) });
+}
+
 # ---------------------------------------------------------------------------
 # One history row
 # ---------------------------------------------------------------------------
+# $albums: the library albums LMS has now (Sources::libraryAlbums).
 sub entryRow {
-    my ($client, $e) = @_;
+    my ($client, $e, $albums) = @_;
     my $kind = $e->{kind} // 'track';
 
     # Named the way LMS names the same thing elsewhere, nothing of our own (Simon, 2026-09-19):
@@ -503,15 +503,26 @@ sub entryRow {
         %play = (type => 'audio', url => $e->{url});
     }
     my $extid = Plugins::ListeningHistory::Sources::extid($e);
+    my $libId = $kind eq 'album' && $e->{source} eq 'library' ? $e->{ref}{album_id} : undef;
 
     return {
         ($kind eq 'album'   ? _titled($client, $name, $e->{artist})
        : $kind eq 'station' ? (name => $name)
-       :                      _trackName($client, $name, $e->{artist}, $e->{album})),
+       :                      _titled($client, $name, $e->{artist}, $e->{album})),
         image       => $e->{artwork} || ICON,
         (defined $extid ? (extid => $extid) : ()),
         %play,
         itemActions => {
+            # LMS's own "tracks of this album", which Material 6.5+ opens as its album page: only for
+            # exactly these params (library_id -1: whatever library view is set). With `add` too, or
+            # Material takes it for a row that can only be opened, and `play`, or the Default skin shows
+            # only Add. Not all of LMS's actions: with five, LMS sends the row without its position
+            # and Material ids it by title, which repeats. Insert stays the row's own.
+            ($libId && $albums->{$libId} ? (
+                items => { command => ['browselibrary', 'items'], fixedParams => { mode => 'tracks', album_id => $libId, library_id => -1 } },
+                play  => { command => ['playlistcontrol'],        fixedParams => { cmd => 'load',    album_id => $libId, library_id => -1 } },
+                add   => { command => ['playlistcontrol'],        fixedParams => { cmd => 'add',     album_id => $libId, library_id => -1 } },
+            ) : ()),
             info => {
                 command     => ['listeninghistory', 'contextmenu'],
                 fixedParams => { id => $e->{id} },
@@ -520,46 +531,23 @@ sub entryRow {
     };
 }
 
-# The title fields of a release-shaped row. Material (and any CLI client) gets `line1` over
-# `line2` — Slim::Control::XMLBrowser sends (line1 || name) . "\n" . line2 when line2 is set —
-# so it shows the album over the artist. The Default / Classic web skins draw only `name`, so
-# that carries the artist too, worded the way LMS's own web lists word it: "Ox by Palace"
-# (core string BY). Found by the 1.0.2 review: without it the web skins lost the artist.
+# A row's titles, worded as LMS words them. Material shows line1 over line2: "Radical Frame" over
+# "Actress", a track as "Live By You from Radical Frame". The web skins draw only `name`, so that says
+# it all: "Live By You by Actress from Radical Frame". A missing artist or album drops its part.
 sub _titled {
-    my ($client, $what, $artist) = @_;
-    return (name => $what) unless defined $artist && length $artist;
-    return (name  => $what . ' ' . cstring($client, 'BY') . ' ' . $artist,
-            line1 => $what, line2 => $artist);
-}
-
-# A single track. The web skins draw `name` alone: "Live By You by Actress from Radical Frame", as
-# LMS names a favourite track (a Qobuz track saved to Favourites reads exactly that). Material gets
-# "Live By You from Radical Frame" over "Actress", the artist on the second line where an album row
-# has it (Simon, 2026-09-21: the one long line was cut off before the artist). Core strings BY and
-# FROM, so it is translated as LMS's own is. A missing artist or album drops its clause; with no
-# artist there is no second line, and the name alone.
-sub _trackName {
-    my ($client, $title, $artist, $album) = @_;
-    my $top = $title;
-    $top .= ' ' . cstring($client, 'FROM') . ' ' . $album if defined $album && length $album;
-    return (name => $top) unless defined $artist && length $artist;
-    my $n = $title . ' ' . cstring($client, 'BY') . ' ' . $artist;
-    $n .= ' ' . cstring($client, 'FROM') . ' ' . $album if defined $album && length $album;
-    return (name => $n, line1 => $top, line2 => $artist);
+    my ($client, $what, $artist, $album) = @_;
+    my $from = defined $album && length $album ? ' ' . cstring($client, 'FROM') . ' ' . $album : '';
+    return (name => $what . $from) unless defined $artist && length $artist;
+    return (name  => $what . ' ' . cstring($client, 'BY') . ' ' . $artist . $from,
+            line1 => $what . $from, line2 => $artist);
 }
 
 # Drill-in and play of an album row: the whole album where the library or the service can
 # rebuild it, otherwise the tracks that were played.
 sub _entryTracks {
     my ($client, $cb, $args, $pt) = @_;
-    my $e = Plugins::ListeningHistory::DB::get($pt->{id});
-    return $cb->({ items => [{ name => cstring($client, 'PLUGIN_LH_EMPTY'), type => 'text' }] })
-        unless $e;
-    Plugins::ListeningHistory::Sources::resolveTracks($client, $e, sub {
-        my $items = shift || [];
-        @$items = ({ name => cstring($client, 'PLUGIN_LH_NO_MATCH'), type => 'text' }) unless @$items;
-        $cb->({ items => $items });
-    });
+    my $e = Plugins::ListeningHistory::DB::get($pt->{id}) or return _menu($client, $cb, []);
+    Plugins::ListeningHistory::Sources::resolveTracks($client, $e, sub { _menu($client, $cb, $_[0], 'PLUGIN_LH_NO_MATCH') });
 }
 
 1;
