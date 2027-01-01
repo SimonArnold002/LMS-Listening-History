@@ -3,6 +3,24 @@
 User-facing release notes, written at each merge to `main`. Per-build engineering notes live in
 `docs/VERSION-HISTORY.md`.
 
+## 1.0.20 — 2027-01-01
+
+Library albums open as LMS's own album page, search results open the right album, and streamed tracks lead to their album and artist.
+
+### Improvements
+- **A library album opens as LMS's own album page** on Material Skin 6.5.1 or newer, instead of a plain list of tracks.
+- **Multi-disc albums are marked on the home shelf**, as in Material's own album lists. This needs Material Skin 6.5.1 or newer, and follows LMS's setting for grouping the discs of an album.
+- **"Go to release" and "Go to artist" work on streamed tracks.** They open the album or the artist on the track's own service, and are in the track's **… → More** menu too. Artist pages are for Qobuz and TIDAL.
+- **By release opens faster** on a large history.
+
+### Fixes
+- **Search results open and play the right entry.** Opening or playing a result could give you an entry from *Recently played* instead.
+- **The home shelf no longer holds up the home screen** when Material loads before a player is chosen.
+
+### Changes
+- **A setting outside its allowed range is now refused**, with LMS's own message. Before, it was moved to the nearest allowed value.
+- **By release follows LMS's "ignore release types" setting.** With it on, library EPs and singles are listed under *Albums*, as they are in LMS.
+
 ## 1.0.19 — 2026-09-24
 
 Radio Paradise's station breaks no longer appear in your history.
